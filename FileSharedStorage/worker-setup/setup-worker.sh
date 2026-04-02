@@ -16,16 +16,19 @@ RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 CYAN='\033[0;36m'; BOLD='\033[1m'; DIM='\033[2m'; RESET='\033[0m'
 
 # ── Config ────────────────────────────────────────────────────────────────────
-MANAGER_URL="http://192.168.1.87:8080"
+MANAGER_IP="192.168.1.87"
+MANAGER_URL="http://${MANAGER_IP}:8080"
 FLAMENCO_VERSION="3.8.5"
 INSTALL_DIR="$HOME/flamenco-worker"
-SHARED_STORAGE="/Volumes/FlamencoShared"
+MOUNT_POINT="$HOME/FlamencoShared"
+SHARE_NAME="FlamencoRenderingTest"
+SHARED_STORAGE="$MOUNT_POINT"
 BLENDER_PATH="/Applications/Blender.app/Contents/MacOS/Blender"
 LOG_FILE="/tmp/flamenco-worker.log"
 DOWNLOAD_ARM64="https://flamenco.blender.org/downloads/flamenco-${FLAMENCO_VERSION}-macos-arm64.tar.gz"
 DOWNLOAD_AMD64="https://flamenco.blender.org/downloads/flamenco-${FLAMENCO_VERSION}-macos-amd64.tar.gz"
 
-STEPS_TOTAL=7
+STEPS_TOTAL=8
 CURRENT_STEP=0
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -89,8 +92,83 @@ echo -e "  ${DIM}This script will install and start the Flamenco render worker${
 echo -e "  ${DIM}on this machine and connect it to the render farm.${RESET}"
 echo ""
 
-# ── Step 1: Detect system ─────────────────────────────────────────────────────
-step "Detecting system"
+# ── Step 1: Mount shared storage ─────────────────────────────────────────────
+step "Mounting shared storage"
+
+if mount | grep -q "$MOUNT_POINT"; then
+  ok "Already mounted at $MOUNT_POINT"
+else
+  mkdir -p "$MOUNT_POINT"
+
+  # Check if credentials are saved in Keychain
+  KEYCHAIN_USER=$(security find-internet-password -s "$MANAGER_IP" -r "smb " \
+    -g 2>/dev/null | grep "acct" | sed 's/.*"acct"<blob>="//' | sed 's/"//' || true)
+  KEYCHAIN_PASS=$(security find-internet-password -s "$MANAGER_IP" -r "smb " \
+    -w 2>/dev/null || true)
+
+  if [ -n "$KEYCHAIN_USER" ] && [ -n "$KEYCHAIN_PASS" ]; then
+    log "Using saved credentials for $KEYCHAIN_USER"
+    SHARE_USER="$KEYCHAIN_USER"
+    SHARE_PASS="$KEYCHAIN_PASS"
+  else
+    echo -e "  Enter the ${BOLD}Manager Mac${RESET} login credentials (needed for write access):"
+    echo -e "  ${DIM}These will be saved to Keychain so you won't be asked again.${RESET}"
+    echo ""
+    read -rp  "  Username › " SHARE_USER </dev/tty
+    read -rsp "  Password › " SHARE_PASS </dev/tty
+    echo ""
+    echo ""
+  fi
+
+  spinner_start "Mounting as '$SHARE_USER'..."
+  # safe='' encodes ALL special chars including @ and : which break URL parsing
+  ENCODED_USER=$(python3 -c \
+    "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" \
+    "$SHARE_USER" 2>/dev/null || echo "$SHARE_USER")
+  ENCODED_PASS=$(python3 -c \
+    "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" \
+    "$SHARE_PASS" 2>/dev/null || echo "$SHARE_PASS")
+  if mount_smbfs \
+       "//${ENCODED_USER}:${ENCODED_PASS}@${MANAGER_IP}/${SHARE_NAME}" \
+       "$MOUNT_POINT" > /tmp/flamenco_mount.log 2>&1; then
+    spinner_stop
+    ok "Mounted as $SHARE_USER"
+    # Save credentials to Keychain for future use
+    security add-internet-password -s "$MANAGER_IP" -r "smb " \
+      -a "$SHARE_USER" -w "$SHARE_PASS" -U 2>/dev/null || true
+    ok "Credentials saved to Keychain"
+  else
+    spinner_stop
+    echo -e "\n  ${RED}✖  Mount failed.${RESET} System error:"
+    sed 's/^/      /' /tmp/flamenco_mount.log
+    echo ""
+    fail "Could not mount //$MANAGER_IP/$SHARE_NAME\n\n  Check on the Manager Mac (192.168.1.87):\n    • System Settings → General → Sharing → File Sharing is ON\n    • '$SHARE_NAME' is in the shared folders list\n    • Username / password are correct\n    • Both Macs are on the same WiFi or network"
+  fi
+
+  ok "Share: //$MANAGER_IP/$SHARE_NAME → $MOUNT_POINT"
+fi
+
+# Verify the share has the expected structure
+spinner_start "Verifying shared storage contents..."
+sleep 1
+spinner_stop
+if [ -d "$MOUNT_POINT/FileSharedStorage" ]; then
+  ok "Shared storage verified: $(ls "$MOUNT_POINT/FileSharedStorage/" | tr '\n' '  ')"
+else
+  fail "Share mounted but 'FileSharedStorage' folder not found inside it.\n  Contents of share: $(ls "$MOUNT_POINT" 2>/dev/null | tr '\n' ' ')\n  Make sure the FlamencoRenderingTest folder is what was shared, not a parent folder."
+fi
+
+# Create /opt/flamenco symlink — same path on every Mac regardless of username
+if [ -L "/opt/flamenco" ] || [ -d "/opt/flamenco" ]; then
+  ok "Path symlink already exists: /opt/flamenco"
+else
+  sudo mkdir -p /opt
+  sudo ln -s "$MOUNT_POINT/FileSharedStorage" /opt/flamenco
+  ok "Created path symlink: /opt/flamenco → $MOUNT_POINT/FileSharedStorage"
+fi
+
+# ── Step 2: Detect system ─────────────────────────────────────────────────────
+step "Detecting system"   # step 2
 
 spinner_start "Reading hardware info..."
 ARCH=$(uname -m)
@@ -135,7 +213,7 @@ step "Installing Flamenco Worker v${FLAMENCO_VERSION}"
 
 mkdir -p "$INSTALL_DIR"
 WORKER_BIN="$INSTALL_DIR/flamenco-worker"
-SHARED_BINARY="${SHARED_STORAGE}/worker-setup/${BINARY_NAME}"
+SHARED_BINARY="${MOUNT_POINT}/FileSharedStorage/worker-setup/${BINARY_NAME}"
 
 # Check if already installed at the correct version
 if [ -x "$WORKER_BIN" ]; then
@@ -220,33 +298,70 @@ ok "Config: $CONFIG_FILE"
 ok "Manager: ${MANAGER_URL}/"
 
 # ── Step 5: GPU setup ─────────────────────────────────────────────────────────
-step "GPU / Render device setup (one-time)"
-
-echo ""
-echo -e "  ${YELLOW}Action required — takes about 30 seconds:${RESET}"
-echo ""
-echo    "    1. Blender will open"
-echo    "    2. Go to  Edit → Preferences → System → Cycles Render Devices"
-echo    "    3. Enable Metal GPU  (or CPU if you prefer)"
-echo    "    4. Press  ⌘Q  to quit — preferences save automatically"
-echo ""
+step "GPU / Render device setup (automated)"
 
 if [ -x "$BLENDER_PATH" ]; then
-  read -rp "  Press Enter to open Blender › " _ </dev/tty
-  echo ""
-  open "$BLENDER_PATH"
-  echo -e "  ${CYAN}▸${RESET}  Blender is opening..."
-  echo ""
-  echo    "  Once Blender is open:"
-  echo    "    1. Edit → Preferences → System → Cycles Render Devices"
-  echo    "    2. Enable Metal GPU  (or CPU if preferred)"
-  echo    "    3. Quit Blender  ⌘Q  — preferences save automatically"
-  echo ""
-  read -rp "  Press Enter here once you have quit Blender › " _ </dev/tty
-  echo ""
-  ok "GPU preferences saved"
+  # Write a headless Python script — runs inside Blender -b, no window needed
+  GPU_SCRIPT=$(mktemp /tmp/flamenco_gpu_XXXX.py)
+  cat > "$GPU_SCRIPT" << 'PYEOF'
+import bpy
+
+prefs  = bpy.context.preferences
+cycles = prefs.addons.get("cycles")
+if not cycles:
+    print("[gpu-setup] Cycles not found — skipping")
+    bpy.ops.wm.quit_blender()
+
+cprefs = cycles.preferences
+cprefs.refresh_devices()
+
+enabled_type = None
+for device_type in ("METAL", "CUDA", "OPTIX", "HIP", "ONEAPI"):
+    try:
+        cprefs.compute_device_type = device_type
+        cprefs.refresh_devices()
+        gpus = [d for d in cprefs.devices if d.type != "CPU"]
+        if gpus:
+            for d in cprefs.devices:
+                d.use = True
+            enabled_type = device_type
+            print(f"[gpu-setup] Enabled {device_type}: {[d.name for d in gpus]}")
+            break
+    except Exception as e:
+        print(f"[gpu-setup] {device_type} unavailable: {e}")
+
+if not enabled_type:
+    try:
+        cprefs.compute_device_type = "NONE"
+    except Exception:
+        pass
+    print("[gpu-setup] No GPU found — CPU will be used")
+
+bpy.ops.wm.save_userpref()
+print("[gpu-setup] Preferences saved")
+bpy.ops.wm.quit_blender()
+PYEOF
+
+  spinner_start "Configuring GPU preferences (running Blender headless)..."
+  "$BLENDER_PATH" -b --python "$GPU_SCRIPT" > /tmp/flamenco_gpu_setup.log 2>&1
+  EXIT_CODE=$?
+  spinner_stop
+  rm -f "$GPU_SCRIPT"
+
+  if [ $EXIT_CODE -eq 0 ]; then
+    GPU_LINE=$(grep "\[gpu-setup\] Enabled" /tmp/flamenco_gpu_setup.log || echo "")
+    if [ -n "$GPU_LINE" ]; then
+      ok "GPU configured: $(echo "$GPU_LINE" | sed 's/.*\[gpu-setup\] //')"
+    else
+      ok "No GPU detected — Blender configured to use CPU"
+    fi
+    ok "Preferences saved (no manual steps needed)"
+  else
+    warn "Blender exited with code $EXIT_CODE — check: cat /tmp/flamenco_gpu_setup.log"
+    warn "Worker will fall back to CPU rendering"
+  fi
 else
-  warn "Blender not found — skipping. Set GPU preferences manually before first render."
+  warn "Blender not found — skipping. Worker will use CPU rendering."
 fi
 
 # ── Step 6: Install launchd service ──────────────────────────────────────────
@@ -285,6 +400,58 @@ cat > "$PLIST_PATH" << PLIST
 </dict>
 </plist>
 PLIST
+
+# Auto-mount agent — remounts the share on login before the worker starts
+MOUNT_PLIST="$HOME/Library/LaunchAgents/org.flamenco.mount.plist"
+MOUNT_SCRIPT="$INSTALL_DIR/mount-share.sh"
+
+cat > "$MOUNT_SCRIPT" << MOUNTSCRIPT
+#!/usr/bin/env bash
+MOUNT_POINT="$MOUNT_POINT"
+MANAGER_IP="$MANAGER_IP"
+SHARE_NAME="$SHARE_NAME"
+if mount | grep -q "\$MOUNT_POINT"; then exit 0; fi
+mkdir -p "\$MOUNT_POINT"
+SHARE_USER=\$(security find-internet-password -s "\$MANAGER_IP" -r "smb " -g 2>/dev/null | grep "acct" | sed 's/.*"acct"<blob>="//' | sed 's/"//' || true)
+SHARE_PASS=\$(security find-internet-password -s "\$MANAGER_IP" -r "smb " -w 2>/dev/null || true)
+if [ -n "\$SHARE_USER" ] && [ -n "\$SHARE_PASS" ]; then
+  ENCODED_USER=\$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "\$SHARE_USER" 2>/dev/null || echo "\$SHARE_USER")
+  ENCODED_PASS=\$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "\$SHARE_PASS" 2>/dev/null || echo "\$SHARE_PASS")
+  mount_smbfs "//\${ENCODED_USER}:\${ENCODED_PASS}@\${MANAGER_IP}/\${SHARE_NAME}" "\$MOUNT_POINT" 2>/dev/null || true
+fi
+MOUNTSCRIPT
+chmod +x "$MOUNT_SCRIPT"
+
+cat > "$MOUNT_PLIST" << MOUNTPLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.flamenco.mount</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>${MOUNT_SCRIPT}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/tmp/flamenco-mount.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/flamenco-mount.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>${HOME}</string>
+    </dict>
+</dict>
+</plist>
+MOUNTPLIST
+
+launchctl unload "$MOUNT_PLIST" 2>/dev/null || true
+launchctl load   "$MOUNT_PLIST" 2>/dev/null || true
+ok "Auto-mount registered: share will remount on every login"
 
 launchctl unload "$PLIST_PATH" 2>/dev/null || true
 launchctl load   "$PLIST_PATH" \

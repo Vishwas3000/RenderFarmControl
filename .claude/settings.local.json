@@ -25,7 +25,16 @@
       "Bash(curl -s \"http://localhost:8080/api/v3/jobs/0ee3a1db-89d4-4fe6-87a4-fe12fa1b11dd/tasks\")",
       "Bash(ipconfig getifaddr:*)",
       "Bash(sw_vers)",
-      "Bash(curl -v http://192.168.1.87:9000/setup-worker.sh)"
+      "Bash(curl -v http://192.168.1.87:9000/setup-worker.sh)",
+      "Bash(curl -s \"http://localhost:8080/api/v3/jobs/4e13b4e5-27cb-4b4b-b47d-d3f3b1502d95\")",
+      "Bash(python3 -c ':*)",
+      "Bash(ls ~/Documents/GitHub/FlamencoRenderingTest/*.blend)",
+      "Bash([ -L \"/opt/flamenco\" ])",
+      "Bash([ -d \"/opt/flamenco\" ])",
+      "Read(//opt/**)",
+      "Bash(sudo mkdir:*)",
+      "Bash(sudo ln:*)",
+      "Bash(curl -s http://localhost:8080/api/v3/jobs/types)"
     ]
   }
 }
